@@ -1425,6 +1425,20 @@ class WalkieController extends ChangeNotifier {
         callSignFor(peerId);
   }
 
+  bool _meshStarted = false;
+
+  /// Radio and nearby links (Bluetooth, Wi-Fi Direct, LAN). Runs during
+  /// setup and right after Clear data, before the wizard finishes.
+  Future<void> startMesh() async {
+    if (started || _meshStarted) return;
+    _meshStarted = true;
+    try {
+      await manager.startMesh();
+      radioDevice.start();
+    } catch (_) {}
+    notifyListeners();
+  }
+
   Future<void> start() async {
     if (started || _starting) return;
     _starting = true;

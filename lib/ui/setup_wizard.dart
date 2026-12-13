@@ -25,6 +25,9 @@ abstract class SetupHost {
   /// Start the links (after the permission step).
   Future<void> startLinks();
 
+  /// Radio and nearby links, as soon as setup is on screen.
+  Future<void> startMesh();
+
   String get internetText;
   CellState get cell;
   Future<void> refreshNet();
@@ -76,6 +79,9 @@ class ControllerSetupHost implements SetupHost {
     await c.start();
     await c.restartDownLinks();
   }
+
+  @override
+  Future<void> startMesh() => c.startMesh();
 
   @override
   String get internetText => c.internetStatus.text;
@@ -197,6 +203,9 @@ class _SetupWizardPageState extends State<SetupWizardPage> {
     super.initState();
     _refresh();
     _life = AppLifecycleListener(onResume: _refresh);
+    // Radio and nearby links, including the launch after Clear data.
+    // The relay still waits for the permissions step.
+    unawaited(h.startMesh());
   }
 
   @override

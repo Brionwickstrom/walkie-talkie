@@ -601,38 +601,54 @@ class TransportManager {
     return List.unmodifiable(list);
   }
 
-  Future<void> start() async {
-    if (_running) return;
-    _running = true;
-    for (final t in _transports) {
-      _subs.add(t.frames.listen(_onInbound));
-      var last = t.status;
-      _subs.add(
-        t.statusChanges.listen((st) {
-          _transportChanges.add(null);
-          final became = st == TransportStatus.running && last != st;
-          last = st;
-          // v1.9.8: first success wins. A link that just came up (a relay
-          // connected, Wi-Fi joined) is announced at once, so phones start
-          // using it now instead of at the next hello tick.
-          if (became && _started && _running) {
-            if (t.kind == TransportKind.lora) {
-              // A radio that connects while a relay is already up still
-              // announces. Presence does not wait on the relay.
-              _radioWasRunning = false;
-              _maybeRadioHello();
-            } else {
-              _onLinkUp(t);
+  bool _wired = false;
+  bool _internetStarted = false;
+
+  /// Radio, Bluetooth, Wi-Fi Direct and LAN. Used during setup and right
+  /// after Clear data, before the relay is started. [start] adds the relay.
+  Future<void> startMesh() => _start(internet: false);
+
+  Future<void> start() => _start(internet: true);
+
+  Future<void> _start({required bool internet}) async {
+    if (_wired && (_internetStarted || !internet)) return;
+    final fresh = !_wired;
+    if (fresh) {
+      _wired = true;
+      _running = true;
+      for (final t in _transports) {
+        _subs.add(t.frames.listen(_onInbound));
+        var last = t.status;
+        _subs.add(
+          t.statusChanges.listen((st) {
+            _transportChanges.add(null);
+            final became = st == TransportStatus.running && last != st;
+            last = st;
+            // v1.9.8: first success wins. A link that just came up (a relay
+            // connected, Wi-Fi joined) is announced at once, so phones start
+            // using it now instead of at the next hello tick.
+            if (became && _started && _running) {
+              if (t.kind == TransportKind.lora) {
+                // A radio that connects while a relay is already up still
+                // announces. Presence does not wait on the relay.
+                _radioWasRunning = false;
+                _maybeRadioHello();
+              } else {
+                _onLinkUp(t);
+              }
             }
-          }
-        }),
-      );
+          }),
+        );
+      }
+      _applyProbePlan();
     }
-    _applyProbePlan();
+    if (internet) _internetStarted = true;
     // Start transports independently: one failing (e.g. Bluetooth off) must
     // not prevent the others from working.
     await Future.wait(
       _transports.map((t) async {
+        if (!internet && t.kind == TransportKind.internet) return;
+        if (!fresh && t.kind != TransportKind.internet) return;
         // Offline power save: the internet relay stays off.
         if (_offline && t.kind == TransportKind.internet) return;
         try {
@@ -642,6 +658,7 @@ class TransportManager {
         }
       }),
     );
+    if (!fresh) return;
     _startHelloTimer();
     _startPruneTimer();
     _missTimer = Timer.periodic(
