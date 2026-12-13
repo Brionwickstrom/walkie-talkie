@@ -1,8 +1,8 @@
 // Phase 1 mesh-first routing (track B). Drives TransportManager, Messenger
 // and Ringer with fake relay, nearby and LoRa links, on top of the
 // per-recipient router (textPathTo, an 18 s confirm-then-LoRa fallback,
-// one group LoRa broadcast, voiceOffline). Starting the radio during
-// setup is not in that router, so that scenario stays skipped.
+// one group LoRa broadcast, voiceOffline). startMesh brings the radio
+// and nearby links up during setup; the relay still waits.
 import 'dart:typed_data';
 
 // ignore: depend_on_referenced_packages
@@ -289,7 +289,7 @@ void main() {
         final summary = rig.manager.connectionSummary();
         expect(rig.manager.peer(bob)!.activeLink, TransportKind.lora);
         expect(summary.bestKind, TransportKind.lora);
-        expect(summary.text, contains('LoRa'));
+        expect(summary.text, 'Radio · 1 heard · Internet off');
         expect(rig.manager.peers.map((p) => p.id), contains(bob));
         await rig.dispose();
       },
@@ -484,8 +484,12 @@ void main() {
     });
 
     test('10 a radio text arrives while setup is still unfinished', () async {
-      var setupFinished = false;
-      final rig = await _open(id: bob, name: 'B');
+      final rig = Phase1Rig(id: bob, name: 'B', withBle: true);
+      await rig.startMesh();
+      expect(rig.net!.status, TransportStatus.stopped);
+      expect(rig.manager.relayConnected, isFalse);
+      expect(rig.ble!.status, TransportStatus.running);
+      expect(rig.lora!.status, TransportStatus.running);
       final got = <ChatArrival>[];
       rig.messenger.chats.listen(got.add);
       final store = ChatStore(MemoryMessageStorage());
@@ -512,7 +516,6 @@ void main() {
       );
       await settle();
 
-      expect(setupFinished, isFalse);
       expect(got, hasLength(1));
       expect(got.single.body.text, 'before the wizard');
       final msg = ChatMessage.fromBody(
@@ -530,20 +533,33 @@ void main() {
     });
 
     testWidgets(
-      '10 the wizard starts the radio before the first step is done '
-      '(needs track A router)',
+      '10 the wizard starts the radio before the first step is done',
       (t) async {
         final host = _SetupHost();
         await t.pumpWidget(MaterialApp(home: SetupWizardPage(host: host)));
-        await t.pump();
-        // Name step is still on screen, and the wizard has not finished.
+        await t.pumpAndSettle();
+        // Name step is still on screen. Radio and nearby links are up.
+        // The relay has not been started.
         expect(find.text('Your call sign'), findsWidgets);
         expect(host.finished, isNull);
-        expect(host.started, isTrue, reason: 'radio is already listening');
+        expect(host.meshStarted, isTrue);
+        expect(host.linksStarted, isFalse);
+
+        await t.enterText(find.byKey(const Key('setup-name')), 'Brion');
+        await t.tap(find.byKey(const Key('setup-next')));
+        await t.pumpAndSettle();
+        expect(find.text('Permissions'), findsWidgets);
+        expect(host.linksStarted, isFalse);
+
+        await t.tap(find.byKey(const Key('setup-next')));
+        await t.pumpAndSettle();
+        expect(
+          host.linksStarted,
+          isTrue,
+          reason: 'relay starts when leaving permissions',
+        );
+        expect(host.finished, isNull);
       },
-      // The router does not start links during setup (that is later work).
-      // testWidgets only accepts a bool skip.
-      skip: true,
     );
 
     test(
@@ -769,9 +785,11 @@ _HourStats _simulateHour({required bool chat}) {
   return stats;
 }
 
-/// Setup wizard host. [started] flips when the wizard calls [startLinks].
+/// Setup wizard host. [meshStarted] flips when the wizard calls
+/// [startMesh]. [linksStarted] flips when it calls [startLinks].
 class _SetupHost implements SetupHost {
-  bool started = false;
+  bool meshStarted = false;
+  bool linksStarted = false;
   bool skipped = false;
   ({String name, int channel, bool private, String? passcode})? finished;
 
@@ -790,7 +808,10 @@ class _SetupHost implements SetupHost {
   @override
   Future<void> requestAllPermissions() async {}
   @override
-  Future<void> startLinks() async => started = true;
+  Future<void> startLinks() async => linksStarted = true;
+
+  @override
+  Future<void> startMesh() async => meshStarted = true;
   @override
   String get internetText => 'Internet: off';
   @override

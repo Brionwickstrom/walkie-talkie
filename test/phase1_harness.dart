@@ -170,6 +170,9 @@ class RelayNet implements RelayConnector {
   @override
   Stream<String> get networkChanges => net.stream;
 
+  @override
+  void abandonConnects() {}
+
   RelaySock? open(String host) {
     for (final s in sockets.reversed) {
       if (s.host == host && !s.closed && !s.ctl.isClosed) return s;
@@ -287,6 +290,15 @@ class Phase1Rig {
 
   Future<void> start() async {
     await manager.start();
+    await messenger.start();
+    ringer.start();
+    clearSent();
+  }
+
+  /// Radio and nearby links only. The relay stays stopped, as during setup
+  /// and right after Clear data.
+  Future<void> startMesh() async {
+    await manager.startMesh();
     await messenger.start();
     ringer.start();
     clearSent();
