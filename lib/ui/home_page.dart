@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../app/config.dart';
+import '../app/voice_availability.dart';
 import '../app/walkie_controller.dart';
 import '../core/link_policy.dart';
 import '../core/peer.dart';
@@ -17,6 +18,7 @@ import '../trip/geo.dart';
 import '../trip/range_logger.dart' show radioNodeLabel;
 import '../trip/range_test.dart' show defaultRangeHomeNode;
 import 'chat_hub.dart';
+import 'voice_offline_talk.dart';
 import 'map_cache_settings.dart';
 import 'chat_page.dart';
 import 'friends_page.dart';
@@ -710,6 +712,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _pttKey(bool down) {
+    if (c.voiceOffline) return;
     final reply = c.replyTarget;
     if (reply != null) {
       c.talkToFriend(reply, down);
@@ -1087,27 +1090,43 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// Big talk button + private reply banner (v1.5.4).
+  ///
+  /// When voice is offline, [VoiceOfflineTalk] replaces the live button.
   Widget _mainTalk(BuildContext context, double pttSize) {
     final reply = c.replyTarget;
     final name = reply == null ? null : c.friendName(reply);
     final n = c.channelListeners;
     final replyTalking =
         reply != null && c.transmitting && c.privateTalkTo == reply;
-    return MainTalkArea(
-      replyName: name,
-      replyTransmitting: replyTalking,
-      onReplyTalk: reply == null ? null : (d) => c.talkToFriend(reply, d),
-      onChannelInstead: c.talkToChannelInstead,
-      onOpenChat: reply == null
-          ? null
-          : () => _openChat(context, friendConversation(reply)),
-      button: PttButton(
+    final offline = c.voiceOffline;
+    final pttSizeHere = reply != null ? pttSize * 0.85 : pttSize;
+    final offlinePanel = VoiceOfflineTalk(
+      availability: offline
+          ? VoiceAvailability.offline
+          : VoiceAvailability.available,
+      onText: () {
+        final size = MediaQuery.sizeOf(context);
+        if (isTwoPane(size.width, size.height)) {
+          _openHub(context, 'Chat', _chatHub());
+        } else {
+          setState(() => _tab = 1);
+        }
+      },
+      onSos: () {
+        setState(() {
+          _tab = _tripTab;
+          _tripFull = false;
+        });
+        unawaited(c.trip?.startSos());
+      },
+      size: offline ? pttSizeHere.clamp(48.0, 96.0) : pttSizeHere,
+      live: PttButton(
         transmitting: reply != null
             ? replyTalking
             : c.transmitting && c.privateTalkTo == null,
         busy: c.talkingPeer != null || (c.announcementMode && !c.isAdmin),
         onChanged: c.mainTalk,
-        size: reply != null ? pttSize * 0.85 : pttSize,
+        size: pttSizeHere,
         toggle: c.settings.toggleTalk,
         onTap: c.toggleTalk,
         private: reply != null,
@@ -1117,6 +1136,27 @@ class _HomePageState extends State<HomePage> {
                   '($n ${n == 1 ? 'person' : 'people'})'
                   '${PlatformCaps.desktop ? ' · or hold Space' : ''}',
       ),
+    );
+    // The offline panel is taller than the live button. Keep it in the
+    // same slot so the people list and Ring / Beep / Message stay on screen.
+    final screenH = MediaQuery.sizeOf(context).height;
+    final button = offline
+        ? SizedBox(
+            height: (screenH * 0.30).clamp(128.0, 280.0),
+            child: SingleChildScrollView(child: offlinePanel),
+          )
+        : offlinePanel;
+    return MainTalkArea(
+      replyName: name,
+      replyTransmitting: replyTalking,
+      onReplyTalk: reply == null || offline
+          ? null
+          : (d) => c.talkToFriend(reply, d),
+      onChannelInstead: c.talkToChannelInstead,
+      onOpenChat: reply == null
+          ? null
+          : () => _openChat(context, friendConversation(reply)),
+      button: button,
     );
   }
 

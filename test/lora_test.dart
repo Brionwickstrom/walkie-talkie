@@ -710,52 +710,36 @@ void main() {
       for (var i = 0; i < n; i++) Uint8List.fromList(List.filled(30, i)),
     ]);
 
-    test(
-      'voice: the Codec 2 copy goes in small chunks, never the Opus one',
-      () async {
-        final a = make(1), b = make(2);
-        final sizes = <int>[];
-        final ids = <int>{};
-        net.drop = (from, to, p) {
-          final pkt = DataPacket.tryDecode(p);
-          if (pkt is ChunkPacket) {
-            sizes.add(pkt.data.length);
-            ids.add(pkt.msgId);
-          }
-          return false;
-        };
-        Uint8List? transcoded;
-        b.radioClipToVoice = (body) async {
-          transcoded = body;
-          return VoiceClip([Uint8List(5)], sentAt: clock.now).encode();
-        };
-        await a.outbox.load();
-        await b.outbox.load();
-        // No radio copy (too long / no codec): waits for a faster link.
-        final long = await a.send(opusClip(500), toPeer: 2, channel: 1);
-        await run([a, b], const Duration(seconds: 30));
-        expect(sizes, isEmpty);
-        expect(a.outgoing.single.viaRadio, isTrue);
-        await a.cancel(long.msgId);
+    test('voice never goes over LoRa, even with a Codec 2 clip', () async {
+      final a = make(1), b = make(2);
+      final sizes = <int>[];
+      net.drop = (from, to, p) {
+        final pkt = DataPacket.tryDecode(p);
+        if (pkt is ChunkPacket) sizes.add(pkt.data.length);
+        return false;
+      };
+      await a.outbox.load();
+      await b.outbox.load();
+      final long = await a.send(opusClip(500), toPeer: 2, channel: 1);
+      await run([a, b], const Duration(seconds: 30));
+      expect(sizes, isEmpty);
+      expect(a.outgoing.single.viaRadio, isTrue);
+      expect(long.hasRadioBody, isFalse);
+      await a.cancel(long.msgId);
 
-        final radio = RadioClipCodec(FakeCodec.new).encode(speech(3000))!;
-        final e = await a.send(
-          opusClip(150),
-          toPeer: 2,
-          channel: 1,
-          radioClip: radio,
-        );
-        await run([a, b], const Duration(minutes: 2));
-        expect(sizes, isNotEmpty);
-        expect(sizes.every((s) => s <= loraChunkSize), isTrue);
-        expect(ids.single, e.msgId | radioTransferBit);
-        expect(RadioClip.looksLike(transcoded!), isTrue);
-        final got = b.inbox.entries.single;
-        expect(got.msgId, e.msgId); // real id, not the transfer id
-        expect(got.viaRadio, isTrue);
-        expect(a.outbox.entries, isEmpty); // delivered (ack over the radio)
-      },
-    );
+      final radio = RadioClipCodec(FakeCodec.new).encode(speech(3000))!;
+      final e = await a.send(
+        opusClip(150),
+        toPeer: 2,
+        channel: 1,
+        radioClip: radio,
+      );
+      await run([a, b], const Duration(seconds: 30));
+      expect(e.hasRadioBody, isFalse);
+      expect(sizes, isEmpty);
+      expect(b.inbox.entries, isEmpty);
+      expect(a.outbox.entries, isNotEmpty);
+    });
 
     test('chat: text and location yes, photos wait', () async {
       final a = make(1), b = make(2);

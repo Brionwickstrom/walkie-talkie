@@ -310,13 +310,13 @@ void main() {
       expect(a.messenger.outbox.entries, hasLength(1));
     });
 
-    test('short voice clip: the Codec 2 copy goes sealed in chunks', () async {
+    test('a voice clip is not queued onto the radio', () async {
       final got = <Object>[];
       b.messenger.received.listen(got.add);
       await a.messenger.outbox.load();
       await b.messenger.outbox.load();
       final radio = RadioClipCodec(FakeCodec.new).encode(speech(3000))!;
-      await a.messenger.send(
+      final e = await a.messenger.send(
         VoiceClip([
           for (var i = 0; i < 150; i++) Uint8List.fromList(List.filled(30, i)),
         ]),
@@ -324,14 +324,11 @@ void main() {
         channel: friendScope,
         radioClip: radio,
       );
-      await run(const Duration(minutes: 3));
-      expect(got, hasLength(1));
-      expect(b.messenger.inbox.entries.single.viaRadio, isTrue);
-      expect(a.messenger.outbox.entries, isEmpty);
-      for (final (bytes, _, _) in a.radio.sent) {
-        expect(bytes.length, lessThanOrEqualTo(loraPayloadBudget));
-        expect(Frame.tryDecode(bytes)!.type, FrameType.sealed);
-      }
+      await run(const Duration(seconds: 30));
+      expect(e.hasRadioBody, isFalse);
+      expect(got, isEmpty);
+      expect(a.radio.sent, isEmpty);
+      expect(a.messenger.outbox.entries, isNotEmpty);
     });
 
     test('live private audio never goes over the radio', () async {

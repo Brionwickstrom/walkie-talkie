@@ -219,6 +219,9 @@ class Messenger {
   /// Chat messages already handed to the radio, so the confirmation
   /// fallback does not send a second copy in the same session.
   final Set<int> _radioHanded = {};
+
+  /// When a one-shot LoRa send was refused (radio down), try again after this.
+  final Map<int, DateTime> _loraNotBefore = {};
   final Set<(int, int)> _radioRx = {};
   final Map<(int, int), Uint8List> _radioBodies = {};
   final Map<(int, int), DateTime> _radioLiveAt = {};
@@ -391,10 +394,11 @@ class Messenger {
     VoiceClip clip, {
     int? toPeer,
     required int channel,
+    // Ignored. Voice clips are never queued onto LoRa.
     RadioClip? radioClip,
   }) async {
+    radioClip = null;
     final entry = OutboxEntry(
-      hasRadioBody: radioClip != null,
       msgId: _random.nextInt(0x7FFFFFFF) + 1,
       toPeer: toPeer,
       channel: channel,
@@ -406,18 +410,7 @@ class Messenger {
     // tell a fresh message from a stale one.
     final body = clip.encode(sentAt: entry.createdAt);
     _bodies[(entry.msgId, false)] = body;
-    Uint8List? radio;
-    if (radioClip != null) {
-      radio = RadioClip(
-        mode: radioClip.mode,
-        bitsPerFrame: radioClip.bitsPerFrame,
-        frameMs: radioClip.frameMs,
-        frames: radioClip.frames,
-        bits: radioClip.bits,
-        sentAt: entry.createdAt,
-      ).encode();
-    }
-    await outbox.add(entry, body, radioBody: radio);
+    await outbox.add(entry, body);
     _changed();
     await tick();
     return entry;
@@ -547,41 +540,25 @@ class Messenger {
           continue;
         }
         final best = link.bestLinkTo(p);
-        final radio = best == TransportKind.lora;
-        Uint8List? body;
-        if (radio) {
-          // Only what fits the radio: a Codec 2 clip, a short text or a
-          // location. Anything else waits for a faster link.
-          body = await _radioBody(e, p, now);
-          if (body == null) continue;
-        }
+        // Voice clips wait for a relay or a nearby phone. Never LoRa.
+        if (best == TransportKind.lora) continue;
         _attempts[key] = n;
         final ble = e.hasBleBody && best == TransportKind.ble;
+        var body = _bodies[(e.msgId, ble)];
         if (body == null) {
-          body = _bodies[(e.msgId, ble)];
-          if (body == null) {
-            body = await outbox.storage.getBlob(
-              ble ? e.bleBlobName : e.blobName,
-            );
-            if (body == null) continue;
-            _bodies[(e.msgId, ble)] = body;
-          }
+          body = await outbox.storage.getBlob(ble ? e.bleBlobName : e.blobName);
+          if (body == null) continue;
+          _bodies[(e.msgId, ble)] = body;
         }
-        if (radio) {
-          _radioSessions.add(key);
-        } else {
-          _radioSessions.remove(key);
-        }
+        _radioSessions.remove(key);
         _sessions[key] = TransferSender(
-          msgId: radio ? (e.msgId | radioTransferBit) : e.msgId,
+          msgId: e.msgId,
           to: p,
           body: body,
           durationMs: e.durationMs,
           channelMessage: e.isChannel,
           now: now,
-          chunkSize: radio
-              ? loraChunkSize - link.frameOverhead
-              : best == TransportKind.ble
+          chunkSize: best == TransportKind.ble
               ? bleChunkSize - link.frameOverhead
               : chunkSize,
         );
@@ -814,6 +791,7 @@ class Messenger {
     _sessions.clear();
     _radioChat.clear();
     _radioHanded.clear();
+    _loraNotBefore.clear();
     _bodies.clear();
     _retryAt.clear();
     _attempts.clear();
@@ -872,10 +850,9 @@ class Messenger {
     } else if (_confirmTimedOut(e, now, waiting: waiting, fast: fast) &&
         !e.loraFallbackDone &&
         !_radioHanded.contains(e.msgId) &&
-        !_radioChat.containsKey(e.msgId)) {
+        !_radioChat.containsKey(e.msgId) &&
+        !(_loraNotBefore[e.msgId]?.isAfter(now) ?? false)) {
       if (await _ensureRadioChat(e, now, once: true, peers: fast)) {
-        e.loraFallbackDone = true;
-        await outbox.save();
         changed = true;
       }
     }
@@ -997,16 +974,32 @@ class Messenger {
       }
       final packets = send.sender.due(now, TransferPacing.lora);
       if (packets.isEmpty) continue;
+      var accepted = false;
       for (final pkt in packets) {
-        await link.sendLoRaChat(
+        if (await link.sendLoRaChat(
           pkt,
           peers: send.channel
               ? (send.peers.isEmpty ? null : send.peers)
               : send.peers,
           channel: send.channel,
-        );
+        )) {
+          accepted = true;
+        }
+      }
+      if (!accepted) {
+        // Nothing reached the radio. A one-shot fallback must be able to
+        // try again; it is marked done only after a send is accepted.
+        if (send.sender.once) {
+          _radioChat.remove(id);
+          _loraNotBefore[id] = now.add(const Duration(seconds: 5));
+        }
+        continue;
       }
       _radioHanded.add(id);
+      if (send.sender.once && !e.loraFallbackDone) {
+        e.loraFallbackDone = true;
+        await outbox.save();
+      }
       changed = true;
     }
     return changed;
@@ -1015,6 +1008,7 @@ class Messenger {
   void _forgetRadioChat(int msgId) {
     _radioChat.remove(msgId);
     _radioHanded.remove(msgId);
+    _loraNotBefore.remove(msgId);
   }
 
   /// The body to send [e] to [peer] over the LoRa radio, or null when it
