@@ -140,6 +140,7 @@ class ConnSnapshot {
     this.radioPaired = false,
     this.radioReady = false,
     this.radioDetail,
+    this.radioHeard = 0,
     this.permissions = const {},
     this.batteryExempt,
     this.stayReachable = true,
@@ -190,6 +191,9 @@ class ConnSnapshot {
   final bool radioPaired;
   final bool radioReady;
   final String? radioDetail;
+
+  /// Phones heard on the radio recently.
+  final int radioHeard;
   final Map<AppPermission, PermState> permissions;
 
   /// Battery optimization off for the app (null = unknown / not Android).
@@ -428,13 +432,22 @@ CheckRow _internet(ConnSnapshot s) {
               : ''}.',
     );
   }
+  final radio = s.radioReady
+      ? ' The long-range radio is connected'
+            '${s.radioHeard == 0 ? '' : ' (${s.radioHeard} heard)'}'
+            ' and does not need mobile data.'
+      : '';
   return CheckRow(
     'internet',
     t,
     CheckLevel.fail,
-    'Not reachable (${_d(p.error, 'no answer')}). Check Wi-Fi / mobile data; '
-        'the app still works nearby over Wi-Fi, Bluetooth and the radio.',
-    s.phoneNet == 'wifi' ? CheckFix.wifiSettings : CheckFix.mobileNetwork,
+    'Not reachable (${_d(p.error, 'no answer')}).$radio '
+        'Nearby Wi-Fi and Bluetooth still work.',
+    s.radioReady
+        ? CheckFix.none
+        : s.phoneNet == 'wifi'
+        ? CheckFix.wifiSettings
+        : CheckFix.mobileNetwork,
   );
 }
 
@@ -607,11 +620,15 @@ CheckRow _radio(ConnSnapshot s) {
     );
   }
   if (s.radioReady) {
+    final who = s.radioHeard == 0
+        ? 'nobody heard yet'
+        : '${s.radioHeard} heard';
     return CheckRow(
       'radio',
       t,
       CheckLevel.ok,
-      'Connected${s.radioDetail != null ? ': ${s.radioDetail}' : ''}.',
+      'Connected${s.radioDetail != null ? ': ${s.radioDetail}' : ''}. '
+          '$who. Texts, SOS and rings use it without mobile data.',
     );
   }
   return CheckRow(

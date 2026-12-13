@@ -587,6 +587,7 @@ class WalkieController extends ChangeNotifier {
         radioPaired: radioPaired,
         radioReady: radioDevice.ready,
         radioDetail: radioDevice.deviceName ?? radioDevice.detail,
+        radioHeard: _radioHeardNow(),
         permissions: await permissionStates(),
         batteryExempt: bridge.supported
             ? await bridge.ignoringBatteryOptimizations()
@@ -910,6 +911,15 @@ class WalkieController extends ChangeNotifier {
 
   /// A LoRa radio is connected (the "Also ask over radio" option).
   bool get radioConnected => manager.radio?.status == TransportStatus.running;
+
+  int _radioHeardNow() {
+    final now = DateTime.now();
+    var n = 0;
+    for (final p in peers) {
+      if (manager.liveLinksOf(p, now).contains(TransportKind.lora)) n++;
+    }
+    return n;
+  }
 
   /// Pull-to-refresh: the people on our channel ([whosWhere] false) or
   /// everyone in Who's where.

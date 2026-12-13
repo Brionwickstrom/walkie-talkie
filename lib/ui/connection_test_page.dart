@@ -239,7 +239,8 @@ class _ConnectionTestPageState extends State<ConnectionTestPage> {
               c.relayOverride.isEmpty
                   ? 'This phone uses the app\'s default relay. If it keeps '
                         'failing while the internet works, the network may '
-                        'block it (some work / school Wi-Fi): try mobile data.'
+                        'block it (some work / school Wi-Fi). The long-range '
+                        'radio still works without that network.'
                   : 'Settings > Relay server is set to "${c.relayOverride}". '
                         'Clear it to use the default relay.',
             ),

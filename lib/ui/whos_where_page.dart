@@ -80,6 +80,7 @@ class _WhosWherePageState extends State<WhosWherePage> {
         showMe: c.settings.showInWhosWhere,
         offline: c.settings.offlineSaver,
         lobbyOnline: c.whosWhere.relayOpen,
+        radioConnected: c.radioConnected,
         onJump: _jump,
         onPerson: _person,
         onShowMe: c.setShowInWhosWhere,
@@ -99,6 +100,7 @@ class WhosWhereView extends StatelessWidget {
     required this.showMe,
     this.offline = false,
     this.lobbyOnline = false,
+    this.radioConnected = false,
     this.privateNumbers = const {},
     this.onJump,
     this.onPerson,
@@ -114,6 +116,9 @@ class WhosWhereView extends StatelessWidget {
   final bool showMe;
   final bool offline;
   final bool lobbyOnline;
+
+  /// A radio is connected, even when nobody has been heard on it yet.
+  final bool radioConnected;
 
   /// Channel numbers this phone has a passcode for (jumping there joins
   /// our private version).
@@ -152,7 +157,9 @@ class WhosWhereView extends StatelessWidget {
                     Expanded(
                       child: Text(
                         total == 0
-                            ? 'Nobody else in range or online yet.'
+                            ? (radioConnected
+                                  ? 'Radio connected · nobody heard yet.'
+                                  : 'Nobody else in range or online yet.')
                             : '$total ${total == 1 ? 'person' : 'people'} on '
                                   '$channels ${channels == 1 ? 'channel' : 'channels'}',
                         key: const Key('whos-where-summary'),
@@ -169,10 +176,13 @@ class WhosWhereView extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
                 child: Text(
                   offline
-                      ? 'Offline power save: nearby phones only (Wi-Fi, '
-                            'Bluetooth, phone relay).'
+                      ? 'Offline power save: nearby phones and the radio. '
+                            'Internet is off.'
                       : lobbyOnline
-                      ? 'Nearby phones and everyone online.'
+                      ? 'Nearby phones, the radio, and everyone online.'
+                      : radioConnected
+                      ? 'Nearby phones and the radio '
+                            '(internet lobby connecting...).'
                       : 'Nearby phones (internet lobby connecting...).',
                   style: theme.textTheme.bodySmall,
                 ),
@@ -401,6 +411,14 @@ class WhoPaths extends StatelessWidget {
             child: Tooltip(
               message: transportName(k),
               child: Icon(transportIcon(k), size: 16, color: cs.primary),
+            ),
+          ),
+        if (links.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(
+              transportName(links.first),
+              style: theme.textTheme.bodySmall,
             ),
           ),
         if (p.hops != null) ...[

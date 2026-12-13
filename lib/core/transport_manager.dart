@@ -2244,12 +2244,16 @@ class TransportManager {
       }
     }
     if (hasGateway) add('Home gateway (LoRa)', TransportKind.lora, null);
+    final radioUp = radio?.status == TransportStatus.running;
+    final heard = radioUp ? _radioHeardCount() : null;
     if (paths.isEmpty) {
       return ConnectionSummary(
         best: null,
         bestRtt: null,
         backups: 0,
         checkEvery: probeInterval,
+        radioHeard: heard,
+        internetOn: relayConnected,
       );
     }
     final best = paths.first;
@@ -2262,7 +2266,20 @@ class TransportManager {
       failing: _peers.values.any(
         (p) => p.channel == scope && p.misses.values.any((m) => m > 0),
       ),
+      radioHeard: best.$2 == TransportKind.lora ? heard : null,
+      internetOn: relayConnected,
     );
+  }
+
+  /// Phones on our channel heard over the radio recently.
+  int _radioHeardCount() {
+    final now = _clock();
+    var n = 0;
+    for (final p in _peers.values) {
+      if (p.channel != scope) continue;
+      if (usableLinks(p, now).contains(TransportKind.lora)) n++;
+    }
+    return n;
   }
 
   /// Urgent: an urgent ring or an SOS (start, repeat, answer). These go
@@ -2970,6 +2987,8 @@ class ConnectionSummary {
     required this.checkEvery,
     this.failing = false,
     this.bestKind,
+    this.radioHeard,
+    this.internetOn = false,
   });
 
   /// "Direct", "Home relay", "Wi-Fi", "Bluetooth", ... null = nothing up.
@@ -2986,7 +3005,18 @@ class ConnectionSummary {
   /// Some link to a phone just missed a check (backups are carrying it).
   final bool failing;
 
+  /// Phones heard on the radio, when the radio is the best path.
+  final int? radioHeard;
+
+  /// A relay transport is connected.
+  final bool internetOn;
+
   String get text {
+    final heard = radioHeard;
+    if (bestKind == TransportKind.lora && heard != null) {
+      final who = heard == 0 ? 'nobody heard yet' : '$heard heard';
+      return 'Radio · $who · Internet ${internetOn ? 'on' : 'off'}';
+    }
     final b = best;
     if (b == null) {
       return 'Looking for a connection · checking every '
