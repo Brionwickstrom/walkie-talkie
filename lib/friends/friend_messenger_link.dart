@@ -39,4 +39,28 @@ class FriendMessengerLink implements MessengerLink {
   String nameOf(int peerId) => links.friend(peerId)?.name ?? '';
   @override
   bool supportsChat(int peerId) => true;
+
+  @override
+  bool get relayConnected => false;
+
+  @override
+  TextPath textPathTo(int peerId) {
+    final b = bestLinkTo(peerId);
+    if (b == TransportKind.lora) return TextPath.radio;
+    if (b == TransportKind.internet) return TextPath.relay;
+    if (b != null) return TextPath.nearby;
+    if (links.relayUpFor(peerId)) return TextPath.queued;
+    return TextPath.radio;
+  }
+
+  @override
+  Future<bool> sendLoRaChat(
+    Uint8List payload, {
+    Set<int>? peers,
+    bool channel = false,
+  }) async {
+    final peer = peers != null && peers.length == 1 ? peers.first : null;
+    if (peer == null) return false;
+    return links.sendOnRadio(peer, links.frame(FrameType.data, payload));
+  }
 }

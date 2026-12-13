@@ -270,6 +270,7 @@ class TransferSender {
     required this.channelMessage,
     required DateTime now,
     int chunkSize = defaultChunkSize,
+    this.once = false,
   }) : chunks = splitBody(body, chunkSize: chunkSize),
        lastProgress = now;
 
@@ -277,6 +278,10 @@ class TransferSender {
   final int to;
   final int durationMs;
   final bool channelMessage;
+
+  /// Each chunk is handed to the link once. Used for the chat confirmation
+  /// fallback so a late LoRa copy is not repeated.
+  final bool once;
   final List<Uint8List> chunks;
   final Set<int> acked = {};
   final Map<int, DateTime> _sentAt = {};
@@ -300,7 +305,7 @@ class TransferSender {
       if (acked.contains(i)) continue;
       final sent = _sentAt[i];
       final timedOut = sent != null && now.difference(sent) >= pacing.rto;
-      if (sent != null && !timedOut) continue;
+      if (sent != null && (once || !timedOut)) continue;
       if (!timedOut && inFlight >= pacing.window) break;
       _sentAt[i] = now;
       if (!timedOut) inFlight++;

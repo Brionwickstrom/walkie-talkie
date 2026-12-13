@@ -148,6 +148,31 @@ typedef Clock = DateTime Function();
 ///   Bluetooth can try direct UDP to us even when the router blocks
 ///   broadcast/mDNS.
 /// * Ping/pong per link measures round-trip time for the debug UI.
+///
+/// How chat text should reach one phone, one path at a time.
+///
+/// Relays first. LoRa only when that phone was last heard on the radio
+/// alone, when no relay is up and no nearby link reaches them, or once
+/// after a relay (or nearby) send goes unconfirmed. SOS and urgent rings
+/// are not text: they go on both paths at once.
+enum TextPath {
+  /// Internet relays. [MultiRelayTransport] races all of them.
+  relay,
+
+  /// Bluetooth, Wi-Fi Direct, LAN, or the phone mesh.
+  nearby,
+
+  /// LoRa now. A channel message is one broadcast, not one packet per phone.
+  radio,
+
+  /// A relay is up, but this phone is not on it. Wait for a delivery
+  /// confirmation, then send once over LoRa.
+  queued,
+}
+
+/// A path a phone was heard on recently, from each link's lastSeen.
+enum ReachKind { relay, nearby, radio }
+
 class TransportManager {
   TransportManager({
     required List<Transport> transports,
@@ -1155,7 +1180,8 @@ class TransportManager {
   }
 
   /// The only way to [peerId] is the LoRa radio: no direct fast link and
-  /// no phone mesh path.
+  /// no phone mesh path. A LoRa gateway does not count (the channel send
+  /// path still radios a phone our own radio hears).
   bool onlyRadio(int peerId) {
     final p = _peers[peerId];
     if (p == null) return false;
@@ -1163,6 +1189,48 @@ class TransportManager {
     if (fastLinks(p, now).isNotEmpty) return false;
     if (meshReachable(peerId)) return false;
     return usableLinks(p, now).contains(TransportKind.lora);
+  }
+
+  /// An internet relay transport is connected right now.
+  bool get relayConnected {
+    final t = _transportOf(TransportKind.internet);
+    return t != null && t.status == TransportStatus.running;
+  }
+
+  /// Paths [peerId] was heard on recently. Empty when this phone is unknown.
+  /// Built from per-link lastSeen (and the phone mesh / a LoRa gateway).
+  Set<ReachKind> reachableBy(int peerId) {
+    final p = _peers[peerId];
+    if (p == null) return const {};
+    final now = _clock();
+    final out = <ReachKind>{};
+    for (final k in usableLinks(p, now)) {
+      switch (k) {
+        case TransportKind.internet:
+          out.add(ReachKind.relay);
+        case TransportKind.lan:
+        case TransportKind.wifiDirect:
+        case TransportKind.ble:
+          out.add(ReachKind.nearby);
+        case TransportKind.lora:
+          out.add(ReachKind.radio);
+      }
+    }
+    if (meshReachable(peerId)) out.add(ReachKind.nearby);
+    if (gatewayReachable(peerId)) out.add(ReachKind.relay);
+    return out;
+  }
+
+  /// Chat routing for [peerId]. Relays win over a nearby link, and a
+  /// nearby link wins over LoRa. LoRa is immediate when it is the only
+  /// fresh path, or when nothing faster exists and no relay is connected.
+  TextPath textPathTo(int peerId) {
+    final by = reachableBy(peerId);
+    if (by.length == 1 && by.contains(ReachKind.radio)) return TextPath.radio;
+    if (by.contains(ReachKind.relay)) return TextPath.relay;
+    if (by.contains(ReachKind.nearby)) return TextPath.nearby;
+    if (!relayConnected) return TextPath.radio;
+    return TextPath.queued;
   }
 
   /// What may go over LoRa (decided on the plain frame, before sealing):
@@ -1740,6 +1808,31 @@ class TransportManager {
       payload: payload,
     ),
   );
+
+  /// One LoRa copy of a chat chunk. Does not also send it on a relay.
+  ///
+  /// [channel] is a single channel broadcast: every radio in range hears
+  /// the same packet, so a group is not repeated once per member. A direct
+  /// chunk is unicast when that phone was heard on the radio, and a
+  /// channel broadcast when it has not been heard yet.
+  bool sendLoRaData(
+    Uint8List payload, {
+    Set<int>? peers,
+    bool channel = false,
+  }) {
+    final frame = Frame(
+      type: FrameType.data,
+      senderId: localNodeId,
+      channel: _wireChannel,
+      seq: _nextSeq(),
+      payload: payload,
+    );
+    final one = !channel && peers != null && peers.length == 1
+        ? peers.first
+        : null;
+    final directed = one != null && radioReachable(one);
+    return _sendRadio(frame, _wire(frame), directed ? {one} : null);
+  }
 
   /// LoRa queue order for a Trip payload: SOS and SOS answers first, quick
   /// messages and pins normal, locations and trails last.
@@ -2348,13 +2441,18 @@ class TransportManager {
   /// urgently) is decided on the plain [inner] frame, as for channel
   /// traffic; the radio only ever sees [bytes] (ciphertext). Addressed to
   /// the friend's radio node when it is known, else broadcast.
-  bool sendSealedRadio(Frame inner, Uint8List bytes, int peerId) {
+  bool sendSealedRadio(
+    Frame inner,
+    Uint8List bytes,
+    int peerId, {
+    bool broadcast = false,
+  }) {
     final r = radio;
     if (r == null || r.status != TransportStatus.running) return false;
     if (!radioAllowed(inner)) return false;
     return r.sendRadio(
       bytes,
-      peerIds: {peerId},
+      peerIds: broadcast ? null : {peerId},
       priority: _radioPriority(inner),
     );
   }

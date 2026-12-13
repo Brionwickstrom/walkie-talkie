@@ -5439,6 +5439,9 @@ class WalkieController extends ChangeNotifier {
   Future<void> _onChat(ChatArrival a, {required bool friend}) async {
     final store = chats;
     if (store == null) return;
+    // A late relay copy and a LoRa copy share a message id. Drop the second
+    // before it reaches the chat store.
+    if (store.contains(a.sender, a.msgId)) return;
     if (a.body.type == ChatType.groupInvite) {
       // Only a friend can hand us a group, and it must open (v2.3.0).
       if (!friend || !takeGroupInvite(a)) return;

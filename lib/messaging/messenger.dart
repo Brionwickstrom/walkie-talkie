@@ -33,6 +33,39 @@ abstract class MessengerLink {
 
   /// The phone understands chat messages (v1.5+).
   bool supportsChat(int peerId);
+
+  /// An internet relay transport is connected.
+  bool get relayConnected => false;
+
+  /// How chat text should reach [peerId]. Fakes derive it from [bestLinkTo].
+  /// The app uses [TransportManager.textPathTo].
+  TextPath textPathTo(int peerId) {
+    final b = bestLinkTo(peerId);
+    if (b == TransportKind.lora) return TextPath.radio;
+    if (b == TransportKind.internet) return TextPath.relay;
+    if (b != null) return TextPath.nearby;
+    if (relayConnected) return TextPath.queued;
+    return TextPath.radio;
+  }
+
+  /// One LoRa copy of a chat chunk. [channel] is one broadcast shared by
+  /// every radio-only member. The default delivers through [sendData]
+  /// (tests). The radio transport sends a single packet.
+  Future<bool> sendLoRaChat(
+    Uint8List payload, {
+    Set<int>? peers,
+    bool channel = false,
+  }) async {
+    final targets = channel
+        ? (peers == null || peers.isEmpty ? reachablePeersOn(scope) : peers)
+        : (peers ?? const <int>{});
+    if (targets.isEmpty) return false;
+    var ok = false;
+    for (final p in targets) {
+      if (await sendData(p, payload)) ok = true;
+    }
+    return ok;
+  }
 }
 
 class ManagerMessengerLink implements MessengerLink {
@@ -60,6 +93,19 @@ class ManagerMessengerLink implements MessengerLink {
   String nameOf(int peerId) => m.peer(peerId)?.displayName ?? '';
   @override
   bool supportsChat(int peerId) => m.peer(peerId)?.supportsChat ?? false;
+
+  @override
+  bool get relayConnected => m.relayConnected;
+
+  @override
+  TextPath textPathTo(int peerId) => m.textPathTo(peerId);
+
+  @override
+  Future<bool> sendLoRaChat(
+    Uint8List payload, {
+    Set<int>? peers,
+    bool channel = false,
+  }) async => m.sendLoRaData(payload, peers: peers, channel: channel);
 }
 
 /// A chat message (text / photo / location) that arrived.
@@ -157,11 +203,22 @@ class Messenger {
   /// Largest chat body sent over the radio (text, a location): ~5 packets.
   static const radioMaxChatBody = 700;
 
+  /// How long a relay or nearby chat send may go without a delivery
+  /// confirmation before one LoRa copy. Inside the 15–20 s window.
+  static const loraConfirmTimeout = Duration(seconds: 18);
+
   /// Turns a received radio clip (Codec 2) into a playable [VoiceClip]
   /// body (Opus). Null result or no hook: the clip is dropped.
   Future<Uint8List?> Function(Uint8List radioClip)? radioClipToVoice;
 
   final Set<(int, int)> _radioSessions = {};
+
+  /// One LoRa transfer per chat message (a channel broadcast, or one direct).
+  final Map<int, _RadioChat> _radioChat = {};
+
+  /// Chat messages already handed to the radio, so the confirmation
+  /// fallback does not send a second copy in the same session.
+  final Set<int> _radioHanded = {};
   final Set<(int, int)> _radioRx = {};
   final Map<(int, int), Uint8List> _radioBodies = {};
   final Map<(int, int), DateTime> _radioLiveAt = {};
@@ -400,6 +457,7 @@ class Messenger {
   Future<void> cancel(int msgId) async {
     _sessions.removeWhere((k, _) => k.$1 == msgId);
     _radioSessions.removeWhere((k) => k.$1 == msgId);
+    _forgetRadioChat(msgId);
     _bodies.removeWhere((k, _) => k.$1 == msgId);
     _radioBodies.removeWhere((k, _) => k.$1 == msgId);
     await outbox.cancel(msgId);
@@ -452,6 +510,7 @@ class Messenger {
       for (final e in expired) {
         _bodies.removeWhere((k, _) => k.$1 == e.msgId);
         _sessions.removeWhere((k, _) => k.$1 == e.msgId);
+        _forgetRadioChat(e.msgId);
       }
       changed = true;
     }
@@ -465,6 +524,10 @@ class Messenger {
 
     // Start sessions for reachable recipients.
     for (final e in List.of(outbox.entries)) {
+      if (e.isChat) {
+        if (await _routeChat(e, now)) changed = true;
+        continue;
+      }
       for (final p in e.pending.toList()) {
         final key = (e.msgId, p);
         if (_sessions.containsKey(key)) continue;
@@ -532,8 +595,14 @@ class Messenger {
       final radio = _radioSessions.contains(entry.key);
       final best = link.bestLinkTo(s.to);
       // A radio transfer stops as soon as a fast link appears (it restarts
-      // with the full message there), and vice versa.
-      final switched = radio != (best == TransportKind.lora);
+      // with the full message there), and vice versa. Chat follows
+      // [TextPath] instead, so a gateway (reported as LoRa) is not treated
+      // as the radio path.
+      final chat = outbox.byId(realMsgId(s.msgId))?.isChat ?? false;
+      final wantRadio = chat
+          ? link.textPathTo(s.to) == TextPath.radio
+          : best == TransportKind.lora;
+      final switched = radio != wantRadio;
       if (!link.isReachable(s.to) ||
           switched ||
           now.difference(s.lastProgress) >
@@ -554,6 +623,8 @@ class Messenger {
         await link.sendData(s.to, pkt);
       }
     }
+
+    if (await _pumpRadioChat(now)) changed = true;
 
     // Delayed acks on the receiving side, and forget stale partials.
     for (final key in _ackDue.keys.toList()) {
@@ -580,7 +651,11 @@ class Messenger {
   /// Handle a data payload from a peer.
   Future<void> onData(InboundData d) async {
     final pkt = DataPacket.tryDecode(d.payload);
-    if (pkt == null || pkt.to != link.localNodeId) return;
+    if (pkt == null) return;
+    // A channel LoRa broadcast is addressed to 0 so every radio member
+    // accepts the same packet. Anything else must be addressed to us.
+    final channelCast = pkt is ChunkPacket && pkt.to == 0 && pkt.channelMessage;
+    if (pkt.to != link.localNodeId && !channelCast) return;
     final now = _clock();
     if (pkt is ReadPacket) {
       for (final id in pkt.ids) {
@@ -595,6 +670,21 @@ class Messenger {
       final ackRadio =
           (pkt.msgId & radioTransferBit) != 0 ||
           d.transport == TransportKind.lora;
+      if ((pkt.msgId & radioTransferBit) != 0) {
+        final radioSend = _radioChat[id];
+        if (radioSend != null && radioSend.sender.msgId == pkt.msgId) {
+          if (radioSend.sender.onAck(pkt, now)) _changed();
+          if (radioSend.sender.complete) {
+            _radioChat.remove(id);
+            await _deliveredTo(id, d.peerId, viaRadio: true);
+          }
+          return;
+        }
+        if (pkt.complete) {
+          await _deliveredTo(id, d.peerId, viaRadio: true);
+        }
+        return;
+      }
       final s = _sessions[key];
       if (s != null) {
         if (s.onAck(pkt, now)) _changed();
@@ -722,6 +812,8 @@ class Messenger {
       await outbox.cancel(e.msgId);
     }
     _sessions.clear();
+    _radioChat.clear();
+    _radioHanded.clear();
     _bodies.clear();
     _retryAt.clear();
     _attempts.clear();
@@ -739,6 +831,190 @@ class Messenger {
       await inbox.markAllPlayed();
     }
     _changed();
+  }
+
+  /// Per-recipient chat routing. Relays (or a nearby phone) first. LoRa for
+  /// a phone last heard only by radio, when no relay is up and nothing
+  /// faster reaches them, or once when a confirmation does not arrive
+  /// within [loraConfirmTimeout]. A group uses one LoRa broadcast.
+  Future<bool> _routeChat(OutboxEntry e, DateTime now) async {
+    if (!scopeMatches(e.channel, link.scope)) return false;
+    var changed = false;
+    final fast = <int>[];
+    final radioPeers = <int>[];
+    var waiting = false;
+    for (final p in e.pending) {
+      switch (link.textPathTo(p)) {
+        case TextPath.relay:
+        case TextPath.nearby:
+          fast.add(p);
+        case TextPath.radio:
+          radioPeers.add(p);
+        case TextPath.queued:
+          waiting = true;
+      }
+    }
+    for (final p in fast) {
+      if (await _startFastChat(e, p, now)) changed = true;
+    }
+    // No relay and nobody on a fast link: say it on the channel instead
+    // of only leaving it in the queue. One broadcast, even before any
+    // radio phone has been heard.
+    final blind =
+        e.isChannel &&
+        !link.relayConnected &&
+        fast.isEmpty &&
+        radioPeers.isEmpty;
+    if (radioPeers.isNotEmpty || blind) {
+      if (await _ensureRadioChat(e, now, once: false, peers: radioPeers)) {
+        changed = true;
+      }
+    } else if (_confirmTimedOut(e, now, waiting: waiting, fast: fast) &&
+        !e.loraFallbackDone &&
+        !_radioHanded.contains(e.msgId) &&
+        !_radioChat.containsKey(e.msgId)) {
+      if (await _ensureRadioChat(e, now, once: true, peers: fast)) {
+        e.loraFallbackDone = true;
+        await outbox.save();
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /// True when a non-radio send has had no delivery confirmation in time.
+  bool _confirmTimedOut(
+    OutboxEntry e,
+    DateTime now, {
+    required bool waiting,
+    required List<int> fast,
+  }) {
+    if (e.loraFallbackDone) return false;
+    if (fast.isEmpty && !waiting && e.recipients.isNotEmpty) return false;
+    if (e.recipients.isEmpty && !link.relayConnected) return false;
+    return now.difference(e.createdAt) >= loraConfirmTimeout;
+  }
+
+  Future<bool> _startFastChat(OutboxEntry e, int p, DateTime now) async {
+    final key = (e.msgId, p);
+    if (_sessions.containsKey(key)) return false;
+    if (!link.isReachable(p)) return false;
+    final retry = _retryAt[key];
+    if (retry != null && now.isBefore(retry)) return false;
+    final n = (_attempts[key] ?? 0) + 1;
+    if (n > maxAttempts) {
+      _attempts.remove(key);
+      _retryAt.remove(key);
+      await outbox.giveUp(e.msgId, p);
+      return true;
+    }
+    _attempts[key] = n;
+    final best = link.bestLinkTo(p);
+    final ble = e.hasBleBody && best == TransportKind.ble;
+    var body = _bodies[(e.msgId, ble)];
+    if (body == null) {
+      body = await outbox.storage.getBlob(ble ? e.bleBlobName : e.blobName);
+      if (body == null) return false;
+      _bodies[(e.msgId, ble)] = body;
+    }
+    _radioSessions.remove(key);
+    _sessions[key] = TransferSender(
+      msgId: e.msgId,
+      to: p,
+      body: body,
+      durationMs: e.durationMs,
+      channelMessage: e.isChannel,
+      now: now,
+      chunkSize: best == TransportKind.ble
+          ? bleChunkSize - link.frameOverhead
+          : chunkSize,
+    );
+    return true;
+  }
+
+  /// Start the single LoRa transfer for [e], if the body may ride the radio.
+  Future<bool> _ensureRadioChat(
+    OutboxEntry e,
+    DateTime now, {
+    required bool once,
+    required List<int> peers,
+  }) async {
+    final existing = _radioChat[e.msgId];
+    if (existing != null) return false;
+    final limitPeer = e.toPeer ?? (peers.isEmpty ? 0 : peers.first);
+    final body = await _radioBody(e, limitPeer, now);
+    if (body == null) return false;
+    _radioChat[e.msgId] = _RadioChat(
+      TransferSender(
+        msgId: e.msgId | radioTransferBit,
+        to: e.isChannel ? 0 : (e.toPeer ?? limitPeer),
+        body: body,
+        durationMs: e.durationMs,
+        channelMessage: e.isChannel,
+        now: now,
+        chunkSize: loraChunkSize - link.frameOverhead,
+        once: once,
+      ),
+      channel: e.isChannel,
+      peers: e.isChannel ? peers.toSet() : {e.toPeer ?? limitPeer},
+    );
+    return true;
+  }
+
+  Future<bool> _pumpRadioChat(DateTime now) async {
+    var changed = false;
+    for (final id in _radioChat.keys.toList()) {
+      final send = _radioChat[id]!;
+      final e = outbox.byId(id);
+      if (e == null || !scopeMatches(e.channel, link.scope)) {
+        _radioChat.remove(id);
+        continue;
+      }
+      if (!send.sender.once && e.toPeer != null) {
+        if (link.textPathTo(e.toPeer!) != TextPath.radio) {
+          // A fast link showed up. Stop the radio copy; the fast session
+          // carries the message. A one-shot fallback is left to finish.
+          _radioChat.remove(id);
+          changed = true;
+          continue;
+        }
+      }
+      if (!send.sender.once &&
+          e.isChannel &&
+          e.recipients.isNotEmpty &&
+          !e.pending.any((p) => link.textPathTo(p) == TextPath.radio) &&
+          link.relayConnected) {
+        _radioChat.remove(id);
+        changed = true;
+        continue;
+      }
+      if (!send.sender.once &&
+          now.difference(send.sender.lastProgress) > radioStallTimeout &&
+          send.sender.sentCount > 0) {
+        _radioChat.remove(id);
+        changed = true;
+        continue;
+      }
+      final packets = send.sender.due(now, TransferPacing.lora);
+      if (packets.isEmpty) continue;
+      for (final pkt in packets) {
+        await link.sendLoRaChat(
+          pkt,
+          peers: send.channel
+              ? (send.peers.isEmpty ? null : send.peers)
+              : send.peers,
+          channel: send.channel,
+        );
+      }
+      _radioHanded.add(id);
+      changed = true;
+    }
+    return changed;
+  }
+
+  void _forgetRadioChat(int msgId) {
+    _radioChat.remove(msgId);
+    _radioHanded.remove(msgId);
   }
 
   /// The body to send [e] to [peer] over the LoRa radio, or null when it
@@ -864,6 +1140,14 @@ class Messenger {
   void _changed() {
     if (!_changes.isClosed) _changes.add(null);
   }
+}
+
+/// One LoRa transfer of a chat message: a channel broadcast, or one direct.
+class _RadioChat {
+  _RadioChat(this.sender, {required this.channel, required this.peers});
+  final TransferSender sender;
+  final bool channel;
+  final Set<int> peers;
 }
 
 /// Whether an outbox entry made on [entryScope] may be sent while we are on
