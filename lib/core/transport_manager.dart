@@ -1254,6 +1254,9 @@ class TransportManager {
           case ControlKind.ring:
           case ControlKind.beep:
           case ControlKind.ringAck:
+            // Same ring id: at most 3 copies on LoRa, and not more often
+            // than [radioRingRepeat]. The relay copy is not limited here
+            // (the ringer repeats it about once a second).
             final key = '${m.kind.name}:${m.id}:${m.status}:${m.to}';
             final now = _clock();
             final prev = _radioRingSent[key];
@@ -1907,7 +1910,15 @@ class TransportManager {
         }
         await Future.wait(all.map((t) => _safeSend(t, bytes, {to})));
         var ok = all.isNotEmpty;
-        if (radioUp && r.sendRadio(bytes, peerIds: {to}, priority: pr)) {
+        // SOS goes on LoRa immediately as well as the relay, even when
+        // that phone has not been heard on the radio yet (then it is a
+        // channel broadcast). The same frame id is deduped on arrival.
+        if (radioUp &&
+            r.sendRadio(
+              bytes,
+              peerIds: radioReachable(to) ? {to} : null,
+              priority: pr,
+            )) {
           ok = true;
         }
         if (radio && !big && hasGateway && _sendGateway(bytes, pr, to: to)) {
@@ -1934,8 +1945,9 @@ class TransportManager {
           }
         }
       }
-      if (radioUp && radioReachable(to)) {
-        if (r.sendRadio(bytes, peerIds: {to}, priority: pr)) return {to};
+      if (radioUp && (sos || radioReachable(to))) {
+        final ids = radioReachable(to) ? {to} : null;
+        if (r.sendRadio(bytes, peerIds: ids, priority: pr)) return {to};
       }
       if (radio && !big && gatewayReachable(to)) {
         if (_sendGateway(bytes, pr, to: to)) return {to};
@@ -2221,7 +2233,9 @@ class TransportManager {
   }
 
   /// Urgent: an urgent ring or an SOS (start, repeat, answer). These go
-  /// out on every path at once (v1.9.8).
+  /// out on LoRa and on the relay at the same time, every time (v1.9.8,
+  /// Phase 1). Receivers drop the second copy by frame sequence and by
+  /// ring or SOS id. Urgent rings still stop after 3 LoRa sends.
   static bool isUrgentFrame(Frame f) {
     if (f.type == FrameType.control) {
       final m = f.control;
@@ -2258,7 +2272,10 @@ class TransportManager {
       final pr = _radioPriority(frame);
       final r = radio;
       if (r != null && r.status == TransportStatus.running) {
-        r.sendRadio(bytes, peerIds: to == null ? null : {to}, priority: pr);
+        // Unheard phone: one channel broadcast, so a radio-only friend
+        // still gets the ring or SOS. Heard phone: directed.
+        final radioTo = to != null && radioReachable(to) ? {to} : null;
+        r.sendRadio(bytes, peerIds: radioTo, priority: pr);
       }
       if (hasGateway) _sendGateway(bytes, pr, to: to);
     }
