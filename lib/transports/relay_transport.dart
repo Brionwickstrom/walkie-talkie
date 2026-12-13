@@ -550,6 +550,8 @@ class RelayTransport extends Transport {
   }
 
   Future<void> _disconnect() async {
+    _connecting = false;
+    connector.abandonConnects();
     _cancelConnectWait();
     _retry?.cancel();
     _retry = null;
@@ -561,7 +563,6 @@ class RelayTransport extends Transport {
     _replaceAttempt++;
     _retryDelay = null;
     _attempt++; // abandon an in-flight connect
-    _connecting = false;
     final sub = _sub;
     _sub = null;
     final ws = _ws;

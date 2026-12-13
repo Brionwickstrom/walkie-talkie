@@ -779,17 +779,19 @@ class TransportManager {
     _radioHelloSoon?.cancel();
     _gatewayHelloSoon?.cancel();
     _pruneTimer?.cancel();
-    for (final s in _subs) {
-      await s.cancel();
-    }
+    // Cancel subscriptions and transport timers before the first await.
+    // Widget tests dispose the controller without waiting, and the binding
+    // then checks that no timer is still pending.
+    final pending = <Future<void>>[for (final s in _subs) s.cancel()];
     _subs.clear();
-    await Future.wait(
-      _transports.map((t) async {
+    for (final t in _transports) {
+      pending.add(() async {
         try {
           await t.stop();
         } catch (_) {}
-      }),
-    );
+      }());
+    }
+    await Future.wait(pending);
   }
 
   Future<void> dispose() async {

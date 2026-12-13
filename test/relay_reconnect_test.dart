@@ -33,6 +33,9 @@ class FakeConnector implements RelayConnector {
   Object? failWith;
   @override
   Stream<String> get networkChanges => net.stream;
+
+  @override
+  void abandonConnects() {}
   @override
   Future<RelaySocket> connect(Uri uri, {required Duration timeout}) async {
     if (failWith != null) throw RelayConnectException('$failWith');

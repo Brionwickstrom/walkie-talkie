@@ -174,6 +174,9 @@ class Net implements RelayConnector {
   Stream<String> get networkChanges => net.stream;
 
   @override
+  void abandonConnects() {}
+
+  @override
   Future<RelaySocket> connect(Uri uri, {required Duration timeout}) async {
     final d = delay[uri.host] ?? Duration.zero;
     if (!delay.containsKey(uri.host) || d > Duration.zero) {
