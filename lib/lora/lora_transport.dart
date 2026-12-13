@@ -185,7 +185,8 @@ class LoraTransport extends Transport {
   final DateTime Function() _clock;
 
   /// A phone heard over LoRa counts as reachable this long (its presence
-  /// beacon comes every ~5 min).
+  /// beacon comes every ~5 min). Phase 1 keeps this at 16 minutes even
+  /// while a relay is connected; a relay must not expire radio peers sooner.
   final Duration peerTimeout;
   final int maxQueue;
   final Duration maxQueueAge;

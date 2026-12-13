@@ -615,7 +615,16 @@ class TransportManager {
           // v1.9.8: first success wins. A link that just came up (a relay
           // connected, Wi-Fi joined) is announced at once, so phones start
           // using it now instead of at the next hello tick.
-          if (became && _started && _running) _onLinkUp(t);
+          if (became && _started && _running) {
+            if (t.kind == TransportKind.lora) {
+              // A radio that connects while a relay is already up still
+              // announces. Presence does not wait on the relay.
+              _radioWasRunning = false;
+              _maybeRadioHello();
+            } else {
+              _onLinkUp(t);
+            }
+          }
         }),
       );
     }
@@ -1329,6 +1338,9 @@ class TransportManager {
   /// One small hello over the radio so far-away phones know we are there
   /// (every [radioHelloInterval], when the radio connects, and soon after
   /// a new phone is heard over LoRa).
+  ///
+  /// Sent whenever a radio is paired and running, whether or not a relay
+  /// is connected. Fast-link hellos never replace this.
   Future<void> sendRadioHello() async {
     final r = radio;
     if (r == null || r.status != TransportStatus.running) return;
@@ -1348,6 +1360,8 @@ class TransportManager {
   }
 
   void _maybeRadioHello() {
+    // Relay state is intentionally not consulted. A connected relay must
+    // not suppress the 5-minute LoRa hello.
     final r = radio;
     final running = r != null && r.status == TransportStatus.running;
     final became = running && !_radioWasRunning;
