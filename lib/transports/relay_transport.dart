@@ -87,6 +87,11 @@ class RelayTransport extends Transport {
   StreamSubscription<String>? _netSub;
   Timer? _retry;
   Timer? _ping;
+
+  /// The short wait inside [_connectAndWait]. Cancelled on stop/dispose so
+  /// a test (or a shutdown) never sees a pending timer.
+  Timer? _connectWait;
+  Completer<void>? _connectWaitDone;
   Duration _backoff = Duration.zero;
   DateTime _lastRx = DateTime.now();
   DateTime? _connectedAt;
@@ -184,9 +189,30 @@ class RelayTransport extends Transport {
     unawaited(_connect());
     if (_serverUri == null) return;
     final deadline = DateTime.now().add(const Duration(seconds: 3));
-    while (_connecting && DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+    while (_connecting && _wanted && DateTime.now().isBefore(deadline)) {
+      await _waitForConnect();
     }
+    _cancelConnectWait();
+  }
+
+  /// One 20 ms pause that [stop] and [dispose] can cancel.
+  Future<void> _waitForConnect() {
+    final done = Completer<void>();
+    _cancelConnectWait();
+    _connectWaitDone = done;
+    _connectWait = Timer(const Duration(milliseconds: 20), () {
+      _connectWait = null;
+      if (!done.isCompleted) done.complete();
+    });
+    return done.future;
+  }
+
+  void _cancelConnectWait() {
+    _connectWait?.cancel();
+    _connectWait = null;
+    final done = _connectWaitDone;
+    _connectWaitDone = null;
+    if (done != null && !done.isCompleted) done.complete();
   }
 
   Future<void> _connect() async {
@@ -524,6 +550,9 @@ class RelayTransport extends Transport {
   }
 
   Future<void> _disconnect() async {
+    _connecting = false;
+    connector.abandonConnects();
+    _cancelConnectWait();
     _retry?.cancel();
     _retry = null;
     _ping?.cancel();
@@ -534,7 +563,6 @@ class RelayTransport extends Transport {
     _replaceAttempt++;
     _retryDelay = null;
     _attempt++; // abandon an in-flight connect
-    _connecting = false;
     final sub = _sub;
     _sub = null;
     final ws = _ws;

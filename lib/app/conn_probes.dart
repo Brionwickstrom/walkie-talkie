@@ -76,7 +76,11 @@ Future<RelayProbe> probeRelay({
         }
       },
       onDone: () {
-        if (!pong.isCompleted) pong.completeError('closed by the relay');
+        // The close code or network error, not a guess that the relay
+        // ended the socket. A proxy, the carrier or the phone can too.
+        if (!pong.isCompleted) {
+          pong.completeError(closedBeforePong(sock?.closeReason, connectMs));
+        }
       },
       onError: (Object e) {
         if (!pong.isCompleted) pong.completeError('$e');
@@ -115,4 +119,11 @@ Future<RelayProbe> probeRelay({
   } finally {
     unawaited(sock.close().catchError((_) {}));
   }
+}
+
+/// Why a relay socket ended before the pong came back.
+String closedBeforePong(String? reason, int connectMs) {
+  final r = (reason ?? '').trim();
+  return 'connected in ${connectMs}ms, then closed before the ping answer'
+      '${r.isEmpty ? ' (no reason given)' : ': $r'}';
 }

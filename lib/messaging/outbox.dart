@@ -15,6 +15,7 @@ class OutboxEntry {
     this.kind = OutboxKind.voice,
     this.hasBleBody = false,
     this.hasRadioBody = false,
+    this.loraFallbackDone = false,
     Set<int>? recipients,
     Set<int>? delivered,
     Set<int>? failed,
@@ -38,6 +39,10 @@ class OutboxEntry {
 
   /// A Codec 2 clip is stored for LoRa radios (voice messages, v1.7.0).
   final bool hasRadioBody;
+
+  /// The confirmation-timeout LoRa copy was already handed to the radio.
+  /// It is never sent a second time. Radio-only delivery does not set this.
+  bool loraFallbackDone;
 
   bool get isChat => kind == OutboxKind.chat;
 
@@ -75,6 +80,7 @@ class OutboxEntry {
     if (isChat) 'k': 'chat',
     if (hasBleBody) 'ble': 1,
     if (hasRadioBody) 'rad': 1,
+    if (loraFallbackDone) 'lf': 1,
     'r': recipients.toList(),
     'd': delivered.toList(),
     if (failed.isNotEmpty) 'f': failed.toList(),
@@ -94,6 +100,7 @@ class OutboxEntry {
         kind: j['k'] == 'chat' ? OutboxKind.chat : OutboxKind.voice,
         hasBleBody: j['ble'] == 1,
         hasRadioBody: j['rad'] == 1,
+        loraFallbackDone: j['lf'] == 1,
         recipients: {for (final x in j['r'] as List) (x as num).toInt()},
         delivered: {for (final x in j['d'] as List) (x as num).toInt()},
         failed: {

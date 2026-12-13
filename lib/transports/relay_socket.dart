@@ -32,6 +32,11 @@ abstract class RelayConnector {
   /// so open sockets are replaced right away. Never fires off Android.
   Stream<String> get networkChanges;
 
+  /// Cancel connect-timeout timers for attempts that have not finished.
+  /// [RelayTransport] calls this from stop/dispose so a test binding does
+  /// not see a timer left pending after the transport is gone.
+  void abandonConnects() {}
+
   /// The platform default: native sockets on Android (they bypass the
   /// Wi-Fi-without-internet process binding), dart:io elsewhere.
   static RelayConnector platform() => Platform.isAndroid
@@ -98,19 +103,53 @@ class IoRelayConnector implements RelayConnector {
   Stream<String> get networkChanges =>
       watchNetwork ? DesktopNetWatch.instance.changes : const Stream.empty();
 
+  final _inFlight = <_IoConnect>[];
+
+  @override
+  void abandonConnects() {
+    final copy = List<_IoConnect>.of(_inFlight);
+    _inFlight.clear();
+    for (final c in copy) {
+      c.timer.cancel();
+      unawaited(c.ws.sink.close().catchError((_) {}));
+    }
+  }
+
   @override
   Future<RelaySocket> connect(Uri uri, {required Duration timeout}) async {
     final ws = WebSocketChannel.connect(uri);
-    try {
-      await ws.ready.timeout(timeout);
-    } on TimeoutException {
+    final timedOut = Completer<void>();
+    final timer = Timer(timeout, () {
+      if (!timedOut.isCompleted) {
+        timedOut.completeError(
+          TimeoutException('timed out after ${timeout.inSeconds}s'),
+        );
+      }
       unawaited(ws.sink.close().catchError((_) {}));
-      throw RelayConnectException('timed out after ${timeout.inSeconds}s');
+    });
+    final flight = _IoConnect(timer, ws);
+    _inFlight.add(flight);
+    try {
+      await Future.any<void>([ws.ready, timedOut.future]);
+      if (timedOut.isCompleted) {
+        throw RelayConnectException('timed out after ${timeout.inSeconds}s');
+      }
+      return _IoSocket(ws);
+    } on RelayConnectException {
+      rethrow;
     } catch (e) {
       throw RelayConnectException(_short(e));
+    } finally {
+      timer.cancel();
+      _inFlight.remove(flight);
     }
-    return _IoSocket(ws);
   }
+}
+
+class _IoConnect {
+  _IoConnect(this.timer, this.ws);
+  final Timer timer;
+  final WebSocketChannel ws;
 }
 
 String _short(Object e) {
@@ -209,18 +248,38 @@ class AndroidRelayConnector implements RelayConnector {
     }
   }
 
+  final _connectTimers = <int, Timer>{};
+
+  @override
+  void abandonConnects() {
+    final ids = _connectTimers.keys.toList();
+    for (final id in ids) {
+      _connectTimers.remove(id)?.cancel();
+      final s = _sockets[id];
+      if (s != null) unawaited(s.close());
+    }
+  }
+
   @override
   Future<RelaySocket> connect(Uri uri, {required Duration timeout}) async {
     final id = _nextId++;
     final s = _NativeSocket(this, id);
     s.opened.future.ignore(); // errors are handled below / after timeout
     _sockets[id] = s;
+    final timer = Timer(timeout, () {
+      if (!s.opened.isCompleted) {
+        s.opened.completeError(
+          TimeoutException('timed out after ${timeout.inSeconds}s'),
+        );
+      }
+    });
+    _connectTimers[id] = timer;
     try {
       s.network = await _ch.invokeMethod<String>('open', {
         'id': id,
         'url': uri.toString(),
       });
-      await s.opened.future.timeout(timeout);
+      await s.opened.future;
       return s;
     } on TimeoutException {
       await s.close();
@@ -231,6 +290,9 @@ class AndroidRelayConnector implements RelayConnector {
     } catch (e) {
       await s.close();
       throw RelayConnectException(_short(e));
+    } finally {
+      timer.cancel();
+      _connectTimers.remove(id);
     }
   }
 }

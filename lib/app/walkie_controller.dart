@@ -13,6 +13,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../audio/audio_engine.dart';
 import 'link_settings.dart';
+import 'voice_availability.dart';
 import 'link_settings.dart' as link_settings;
 
 import 'package:flutter_blue_plus/flutter_blue_plus.dart' as fbp;
@@ -586,6 +587,7 @@ class WalkieController extends ChangeNotifier {
         radioPaired: radioPaired,
         radioReady: radioDevice.ready,
         radioDetail: radioDevice.deviceName ?? radioDevice.detail,
+        radioHeard: _radioHeardNow(),
         permissions: await permissionStates(),
         batteryExempt: bridge.supported
             ? await bridge.ignoringBatteryOptimizations()
@@ -909,6 +911,15 @@ class WalkieController extends ChangeNotifier {
 
   /// A LoRa radio is connected (the "Also ask over radio" option).
   bool get radioConnected => manager.radio?.status == TransportStatus.running;
+
+  int _radioHeardNow() {
+    final now = DateTime.now();
+    var n = 0;
+    for (final p in peers) {
+      if (manager.liveLinksOf(p, now).contains(TransportKind.lora)) n++;
+    }
+    return n;
+  }
 
   /// Pull-to-refresh: the people on our channel ([whosWhere] false) or
   /// everyone in Who's where.
@@ -1368,6 +1379,16 @@ class WalkieController extends ChangeNotifier {
   /// "Home relay" / "Backup relay" in use (null = none connected).
   String? get relayInUse => _relay.activeLabel;
 
+  /// Live Talk has no relay and no nearby phone. Voice never uses LoRa.
+  bool get voiceOffline =>
+      voiceAvailability(
+        relayUp: relayInUse != null,
+        nearby:
+            manager.hasMeshNeighbours ||
+            nearbyVoice([for (final p in peers) manager.bestLinkTo(p.id)]),
+      ) ==
+      VoiceAvailability.offline;
+
   /// Phones reached over a direct internet link right now (v1.8.9).
   Set<int> get directPeers => _relay.direct?.upPeers ?? const {};
 
@@ -1412,6 +1433,20 @@ class WalkieController extends ChangeNotifier {
     return manager.peer(peerId)?.displayName ??
         friendLinks.friend(peerId)?.name ??
         callSignFor(peerId);
+  }
+
+  bool _meshStarted = false;
+
+  /// Radio and nearby links (Bluetooth, Wi-Fi Direct, LAN). Runs during
+  /// setup and right after Clear data, before the wizard finishes.
+  Future<void> startMesh() async {
+    if (started || _meshStarted) return;
+    _meshStarted = true;
+    try {
+      await manager.startMesh();
+      radioDevice.start();
+    } catch (_) {}
+    notifyListeners();
   }
 
   Future<void> start() async {
@@ -1473,6 +1508,7 @@ class WalkieController extends ChangeNotifier {
     _subs.add(
       manager.transportChanges.listen((_) {
         _logLinks();
+        _stopTalkIfVoiceOffline();
         notifyListeners();
       }),
     );
@@ -2905,6 +2941,7 @@ class WalkieController extends ChangeNotifier {
       bridge.cancelTalking(id);
     }
     _talkingPrev = talking;
+    _stopTalkIfVoiceOffline();
     _audio.talkerActive = talking.isNotEmpty || _friendTalkTimers.isNotEmpty;
     if (talking.isNotEmpty) {
       _audio.setFocus(true);
@@ -2917,6 +2954,7 @@ class WalkieController extends ChangeNotifier {
   // ---------------------------------------------------------------- PTT
 
   Future<void> pushToTalk(bool down) async {
+    if (down && voiceOffline) return;
     if (privateTalkTo != null) {
       if (!down) await talkToFriend(privateTalkTo!, false);
       return;
@@ -3297,22 +3335,12 @@ class WalkieController extends ChangeNotifier {
     }
     final m = rec.toFriend ? friendMessenger : messenger;
     if (m == null) return;
-    // With a radio paired, also keep a Codec 2 copy for phones (and, since
-    // v1.8.3, friends) that only the radio reaches. Friend copies are
-    // sealed with the pair key like everything else to that friend.
-    final radioClip = _makeRadioClip(clip);
-    if (radioPaired && radioClip == null && radioVoiceSupported) {
-      _notice(
-        'Over the radio voice messages can be up to '
-        '${RadioClip.maxDurationMs ~/ 1000} s: this one goes by Wi-Fi, '
-        'Bluetooth or internet only.',
-      );
-    }
+    // Voice clips stay on a relay or a nearby phone. No Codec 2 copy is
+    // made or queued for the radio.
     final e = await m.send(
       clip,
       toPeer: rec.toPeer,
       channel: rec.toFriend ? friendScope : scope,
-      radioClip: radioClip,
     );
     final who = rec.toPeer == null
         ? channelLabel
@@ -3332,30 +3360,6 @@ class WalkieController extends ChangeNotifier {
   // ------------------------------------------------------- LoRa radio
 
   bool get radioPaired => radioDevice.deviceId != null;
-
-  /// Codec 2 copy of [clip] for the radio, or null (no radio, no codec,
-  /// longer than [RadioClip.maxDurationMs] of speech).
-  RadioClip? _makeRadioClip(VoiceClip clip) {
-    final codec = _radioCodec;
-    if (codec == null || !radioPaired) return null;
-    try {
-      final dec = OpusVoiceDecoder();
-      final pcm = BytesBuilder(copy: false);
-      try {
-        for (final p in clip.packets) {
-          final f = dec.decode(p);
-          pcm.add(f.buffer.asUint8List(f.offsetInBytes, f.lengthInBytes));
-        }
-      } finally {
-        dec.dispose();
-      }
-      final raw = pcm.takeBytes();
-      final samples = Int16List.view(raw.buffer, 0, raw.length ~/ 2);
-      return codec.encode(samples, sentAt: DateTime.now());
-    } catch (_) {
-      return null;
-    }
-  }
 
   /// A Codec 2 clip from the radio -> a normal (Opus) voice message body.
   Future<Uint8List?> _radioClipToVoice(Uint8List body) async {
@@ -5057,7 +5061,12 @@ class WalkieController extends ChangeNotifier {
   /// Friends whose private talk is playing now.
   Set<int> get friendsTalking => _friendTalkTimers.keys.toSet();
 
+  void _stopTalkIfVoiceOffline() {
+    if (transmitting && voiceOffline) unawaited(pushToTalk(false));
+  }
+
   Future<void> talkToFriend(int id, bool down) async {
+    if (down && voiceOffline) return;
     if (down) {
       if (transmitting || recording != null) return;
       // Private talk only ever goes out sealed with the pair key over the
@@ -5065,8 +5074,8 @@ class WalkieController extends ChangeNotifier {
       if (!canTalkPrivately(id)) {
         _notice(
           friendLinks.isFriend(id) && friendLinks.radioPathTo(id)
-              ? '${friendName(id)} is only reachable over the radio: send a '
-                    'voice message (up to 8 s) instead.'
+              ? '${friendName(id)} is only reachable over the radio. '
+                    'Use Text or SOS.'
               : friendLinks.isFriend(id)
               ? '${friendName(id)} is out of reach. Send a voice message '
                     "instead: it will send when they're back."
@@ -5439,6 +5448,9 @@ class WalkieController extends ChangeNotifier {
   Future<void> _onChat(ChatArrival a, {required bool friend}) async {
     final store = chats;
     if (store == null) return;
+    // A late relay copy and a LoRa copy share a message id. Drop the second
+    // before it reaches the chat store.
+    if (store.contains(a.sender, a.msgId)) return;
     if (a.body.type == ChatType.groupInvite) {
       // Only a friend can hand us a group, and it must open (v2.3.0).
       if (!friend || !takeGroupInvite(a)) return;

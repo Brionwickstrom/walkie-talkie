@@ -63,6 +63,9 @@ class _Net implements RelayConnector {
   Stream<String> get networkChanges => net.stream;
 
   @override
+  void abandonConnects() {}
+
+  @override
   Future<RelaySocket> connect(Uri uri, {required Duration timeout}) async {
     (attempts[uri.host] ??= []).add(timeout);
     final n = failNext[uri.host] ?? 0;

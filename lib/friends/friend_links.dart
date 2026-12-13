@@ -231,7 +231,7 @@ class ManagerFriendFarPaths implements FriendFarPaths {
   bool radioReachable(int peer) => m.canReachOn(TransportKind.lora, peer);
   @override
   bool sendRadio(Frame inner, Uint8List bytes, int peer) =>
-      m.sendSealedRadio(inner, bytes, peer);
+      m.sendSealedRadio(inner, bytes, peer, broadcast: !m.radioReachable(peer));
   @override
   bool heardOn(TransportKind kind, int peer) => m.heardOn(kind, peer);
 }
@@ -494,6 +494,23 @@ class FriendLinks {
 
   /// The LoRa radio reaches [id]'s phone.
   bool radioPathTo(int id) => far?.radioReachable(id) ?? false;
+
+  /// The friend's relay room is connected, even if they have gone quiet.
+  bool relayUpFor(int id) {
+    final f = _friends[id];
+    if (f == null) return false;
+    final t = _relays[f.key.room];
+    return t != null && t.status == TransportStatus.running;
+  }
+
+  /// Sealed [inner] on the LoRa radio only. Broadcasts when [id] has not
+  /// been heard on the radio yet. Does not also send on a relay.
+  bool sendOnRadio(int id, Frame inner) {
+    final f = _friends[id];
+    final fp = far;
+    if (f == null || fp == null) return false;
+    return fp.sendRadio(inner, f.key.seal(inner), id);
+  }
 
   /// Best way to [id] right now: direct, else phone mesh, else radio.
   FriendPath? pathTo(int id) {

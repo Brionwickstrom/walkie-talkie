@@ -707,6 +707,9 @@ class FakeHost implements SetupHost {
 
   @override
   Future<void> startLinks() async => started = true;
+
+  @override
+  Future<void> startMesh() async {}
   @override
   String get internetText => 'Internet: connected via mobile data';
   @override

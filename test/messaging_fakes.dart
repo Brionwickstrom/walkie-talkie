@@ -84,6 +84,38 @@ class FakeNode implements MessengerLink, RingLink {
   bool supportsChat(int peerId) => chatPeers?.contains(peerId) ?? true;
 
   @override
+  bool get relayConnected => false;
+
+  @override
+  TextPath textPathTo(int peerId) {
+    final b = bestLinkTo(peerId);
+    if (b == TransportKind.lora) return TextPath.radio;
+    if (b == TransportKind.internet) return TextPath.relay;
+    if (b != null) return TextPath.nearby;
+    if (relayConnected) return TextPath.queued;
+    return TextPath.radio;
+  }
+
+  @override
+  Future<bool> sendLoRaChat(
+    Uint8List payload, {
+    Set<int>? peers,
+    bool channel = false,
+  }) async {
+    final targets = channel
+        ? (peers == null || peers.isEmpty
+              ? reachablePeersOn(this.channel)
+              : peers)
+        : (peers ?? const <int>{});
+    if (targets.isEmpty) return false;
+    var ok = false;
+    for (final p in targets) {
+      if (await sendData(p, payload)) ok = true;
+    }
+    return ok;
+  }
+
+  @override
   Stream<InboundData> get data => _data.stream;
 
   @override

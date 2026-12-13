@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show PlatformDispatcher;
 
@@ -31,10 +32,13 @@ Future<void> main() async {
     await controller.settingsStore.save(controller.settings);
   }
   runApp(WalkieApp(controller: controller));
+  // Radio and nearby links start immediately, including a fresh install
+  // and the launch after Clear data, while the setup wizard is still up.
+  unawaited(controller.startMesh());
   // Normally the home screen starts the controller. When Android starts the
   // app with no screen (after a reboot, or after it was killed while
   // "stay reachable" is on) nothing is drawn, so start it here.
-  // First run: the setup wizard starts it (v1.8.7).
+  // First run: the setup wizard finishes the relay start (v1.8.7).
   Future.delayed(const Duration(seconds: 3), () {
     if (controller.setupEntry != SetupEntry.wizard) controller.start();
   });

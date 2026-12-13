@@ -361,11 +361,11 @@ LinkInfo describeCell(CellState s, CellInfo? i, {bool ios = false}) {
     ),
     CellState.blocked => (
       'Not reaching the relay$suffix',
-      'There is cell service, but the app cannot reach the internet relay '
-          'over it. Mobile data may be off, or limited for this app: in App '
-          'info > Mobile data, turn on Mobile data and Background data '
-          '(and Unrestricted data${i?.dataSaver == true ? ', Data saver is on' : ' if Data saver is on'}). '
-          'Check that mobile data is on in the phone\'s network settings. '
+      'There is cell service, but the internet relay is not reached over it. '
+          'The long-range radio still works without mobile data. To use the '
+          'relay, in App info > Mobile data turn on Mobile data and '
+          'Background data (and Unrestricted data'
+          '${i?.dataSaver == true ? ', Data saver is on' : ' if Data saver is on'}). '
           '(If it still fails, the relay itself may be down.)',
     ),
     CellState.saver => (
@@ -441,9 +441,9 @@ AloneReason aloneReason({
               'service${why.isEmpty ? '' : ' ($why)'}.',
         CellState.blocked =>
           'Not connected to the internet relay over mobile data'
-              '${why.isEmpty ? '' : ' ($why)'}. Mobile data may be off or '
-              'restricted for this app: allow Mobile data and Background '
-              'data in App info.',
+              '${why.isEmpty ? '' : ' ($why)'}. The long-range radio still '
+              'works without mobile data. If you want the relay, allow '
+              'Mobile data and Background data in App info.',
         _ =>
           'Not connected to the internet relay'
               '${why.isEmpty ? '' : ' ($why)'}.',

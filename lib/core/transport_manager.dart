@@ -148,6 +148,31 @@ typedef Clock = DateTime Function();
 ///   Bluetooth can try direct UDP to us even when the router blocks
 ///   broadcast/mDNS.
 /// * Ping/pong per link measures round-trip time for the debug UI.
+///
+/// How chat text should reach one phone, one path at a time.
+///
+/// Relays first. LoRa only when that phone was last heard on the radio
+/// alone, when no relay is up and no nearby link reaches them, or once
+/// after a relay (or nearby) send goes unconfirmed. SOS and urgent rings
+/// are not text: they go on both paths at once.
+enum TextPath {
+  /// Internet relays. [MultiRelayTransport] races all of them.
+  relay,
+
+  /// Bluetooth, Wi-Fi Direct, LAN, or the phone mesh.
+  nearby,
+
+  /// LoRa now. A channel message is one broadcast, not one packet per phone.
+  radio,
+
+  /// A relay is up, but this phone is not on it. Wait for a delivery
+  /// confirmation, then send once over LoRa.
+  queued,
+}
+
+/// A path a phone was heard on recently, from each link's lastSeen.
+enum ReachKind { relay, nearby, radio }
+
 class TransportManager {
   TransportManager({
     required List<Transport> transports,
@@ -576,29 +601,54 @@ class TransportManager {
     return List.unmodifiable(list);
   }
 
-  Future<void> start() async {
-    if (_running) return;
-    _running = true;
-    for (final t in _transports) {
-      _subs.add(t.frames.listen(_onInbound));
-      var last = t.status;
-      _subs.add(
-        t.statusChanges.listen((st) {
-          _transportChanges.add(null);
-          final became = st == TransportStatus.running && last != st;
-          last = st;
-          // v1.9.8: first success wins. A link that just came up (a relay
-          // connected, Wi-Fi joined) is announced at once, so phones start
-          // using it now instead of at the next hello tick.
-          if (became && _started && _running) _onLinkUp(t);
-        }),
-      );
+  bool _wired = false;
+  bool _internetStarted = false;
+
+  /// Radio, Bluetooth, Wi-Fi Direct and LAN. Used during setup and right
+  /// after Clear data, before the relay is started. [start] adds the relay.
+  Future<void> startMesh() => _start(internet: false);
+
+  Future<void> start() => _start(internet: true);
+
+  Future<void> _start({required bool internet}) async {
+    if (_wired && (_internetStarted || !internet)) return;
+    final fresh = !_wired;
+    if (fresh) {
+      _wired = true;
+      _running = true;
+      for (final t in _transports) {
+        _subs.add(t.frames.listen(_onInbound));
+        var last = t.status;
+        _subs.add(
+          t.statusChanges.listen((st) {
+            _transportChanges.add(null);
+            final became = st == TransportStatus.running && last != st;
+            last = st;
+            // v1.9.8: first success wins. A link that just came up (a relay
+            // connected, Wi-Fi joined) is announced at once, so phones start
+            // using it now instead of at the next hello tick.
+            if (became && _started && _running) {
+              if (t.kind == TransportKind.lora) {
+                // A radio that connects while a relay is already up still
+                // announces. Presence does not wait on the relay.
+                _radioWasRunning = false;
+                _maybeRadioHello();
+              } else {
+                _onLinkUp(t);
+              }
+            }
+          }),
+        );
+      }
+      _applyProbePlan();
     }
-    _applyProbePlan();
+    if (internet) _internetStarted = true;
     // Start transports independently: one failing (e.g. Bluetooth off) must
     // not prevent the others from working.
     await Future.wait(
       _transports.map((t) async {
+        if (!internet && t.kind == TransportKind.internet) return;
+        if (!fresh && t.kind != TransportKind.internet) return;
         // Offline power save: the internet relay stays off.
         if (_offline && t.kind == TransportKind.internet) return;
         try {
@@ -608,6 +658,7 @@ class TransportManager {
         }
       }),
     );
+    if (!fresh) return;
     _startHelloTimer();
     _startPruneTimer();
     _missTimer = Timer.periodic(
@@ -728,17 +779,19 @@ class TransportManager {
     _radioHelloSoon?.cancel();
     _gatewayHelloSoon?.cancel();
     _pruneTimer?.cancel();
-    for (final s in _subs) {
-      await s.cancel();
-    }
+    // Cancel subscriptions and transport timers before the first await.
+    // Widget tests dispose the controller without waiting, and the binding
+    // then checks that no timer is still pending.
+    final pending = <Future<void>>[for (final s in _subs) s.cancel()];
     _subs.clear();
-    await Future.wait(
-      _transports.map((t) async {
+    for (final t in _transports) {
+      pending.add(() async {
         try {
           await t.stop();
         } catch (_) {}
-      }),
-    );
+      }());
+    }
+    await Future.wait(pending);
   }
 
   Future<void> dispose() async {
@@ -1155,7 +1208,8 @@ class TransportManager {
   }
 
   /// The only way to [peerId] is the LoRa radio: no direct fast link and
-  /// no phone mesh path.
+  /// no phone mesh path. A LoRa gateway does not count (the channel send
+  /// path still radios a phone our own radio hears).
   bool onlyRadio(int peerId) {
     final p = _peers[peerId];
     if (p == null) return false;
@@ -1163,6 +1217,48 @@ class TransportManager {
     if (fastLinks(p, now).isNotEmpty) return false;
     if (meshReachable(peerId)) return false;
     return usableLinks(p, now).contains(TransportKind.lora);
+  }
+
+  /// An internet relay transport is connected right now.
+  bool get relayConnected {
+    final t = _transportOf(TransportKind.internet);
+    return t != null && t.status == TransportStatus.running;
+  }
+
+  /// Paths [peerId] was heard on recently. Empty when this phone is unknown.
+  /// Built from per-link lastSeen (and the phone mesh / a LoRa gateway).
+  Set<ReachKind> reachableBy(int peerId) {
+    final p = _peers[peerId];
+    if (p == null) return const {};
+    final now = _clock();
+    final out = <ReachKind>{};
+    for (final k in usableLinks(p, now)) {
+      switch (k) {
+        case TransportKind.internet:
+          out.add(ReachKind.relay);
+        case TransportKind.lan:
+        case TransportKind.wifiDirect:
+        case TransportKind.ble:
+          out.add(ReachKind.nearby);
+        case TransportKind.lora:
+          out.add(ReachKind.radio);
+      }
+    }
+    if (meshReachable(peerId)) out.add(ReachKind.nearby);
+    if (gatewayReachable(peerId)) out.add(ReachKind.relay);
+    return out;
+  }
+
+  /// Chat routing for [peerId]. Relays win over a nearby link, and a
+  /// nearby link wins over LoRa. LoRa is immediate when it is the only
+  /// fresh path, or when nothing faster exists and no relay is connected.
+  TextPath textPathTo(int peerId) {
+    final by = reachableBy(peerId);
+    if (by.length == 1 && by.contains(ReachKind.radio)) return TextPath.radio;
+    if (by.contains(ReachKind.relay)) return TextPath.relay;
+    if (by.contains(ReachKind.nearby)) return TextPath.nearby;
+    if (!relayConnected) return TextPath.radio;
+    return TextPath.queued;
   }
 
   /// What may go over LoRa (decided on the plain frame, before sealing):
@@ -1186,6 +1282,9 @@ class TransportManager {
           case ControlKind.ring:
           case ControlKind.beep:
           case ControlKind.ringAck:
+            // Same ring id: at most 3 copies on LoRa, and not more often
+            // than [radioRingRepeat]. The relay copy is not limited here
+            // (the ringer repeats it about once a second).
             final key = '${m.kind.name}:${m.id}:${m.status}:${m.to}';
             final now = _clock();
             final prev = _radioRingSent[key];
@@ -1258,6 +1357,9 @@ class TransportManager {
   /// One small hello over the radio so far-away phones know we are there
   /// (every [radioHelloInterval], when the radio connects, and soon after
   /// a new phone is heard over LoRa).
+  ///
+  /// Sent whenever a radio is paired and running, whether or not a relay
+  /// is connected. Fast-link hellos never replace this.
   Future<void> sendRadioHello() async {
     final r = radio;
     if (r == null || r.status != TransportStatus.running) return;
@@ -1277,6 +1379,8 @@ class TransportManager {
   }
 
   void _maybeRadioHello() {
+    // Relay state is intentionally not consulted. A connected relay must
+    // not suppress the 5-minute LoRa hello.
     final r = radio;
     final running = r != null && r.status == TransportStatus.running;
     final became = running && !_radioWasRunning;
@@ -1741,6 +1845,31 @@ class TransportManager {
     ),
   );
 
+  /// One LoRa copy of a chat chunk. Does not also send it on a relay.
+  ///
+  /// [channel] is a single channel broadcast: every radio in range hears
+  /// the same packet, so a group is not repeated once per member. A direct
+  /// chunk is unicast when that phone was heard on the radio, and a
+  /// channel broadcast when it has not been heard yet.
+  bool sendLoRaData(
+    Uint8List payload, {
+    Set<int>? peers,
+    bool channel = false,
+  }) {
+    final frame = Frame(
+      type: FrameType.data,
+      senderId: localNodeId,
+      channel: _wireChannel,
+      seq: _nextSeq(),
+      payload: payload,
+    );
+    final one = !channel && peers != null && peers.length == 1
+        ? peers.first
+        : null;
+    final directed = one != null && radioReachable(one);
+    return _sendRadio(frame, _wire(frame), directed ? {one} : null);
+  }
+
   /// LoRa queue order for a Trip payload: SOS and SOS answers first, quick
   /// messages and pins normal, locations and trails last.
   static LoraPriority tripRadioPriority(Uint8List payload) {
@@ -1814,7 +1943,15 @@ class TransportManager {
         }
         await Future.wait(all.map((t) => _safeSend(t, bytes, {to})));
         var ok = all.isNotEmpty;
-        if (radioUp && r.sendRadio(bytes, peerIds: {to}, priority: pr)) {
+        // SOS goes on LoRa immediately as well as the relay, even when
+        // that phone has not been heard on the radio yet (then it is a
+        // channel broadcast). The same frame id is deduped on arrival.
+        if (radioUp &&
+            r.sendRadio(
+              bytes,
+              peerIds: radioReachable(to) ? {to} : null,
+              priority: pr,
+            )) {
           ok = true;
         }
         if (radio && !big && hasGateway && _sendGateway(bytes, pr, to: to)) {
@@ -1841,8 +1978,9 @@ class TransportManager {
           }
         }
       }
-      if (radioUp && radioReachable(to)) {
-        if (r.sendRadio(bytes, peerIds: {to}, priority: pr)) return {to};
+      if (radioUp && (sos || radioReachable(to))) {
+        final ids = radioReachable(to) ? {to} : null;
+        if (r.sendRadio(bytes, peerIds: ids, priority: pr)) return {to};
       }
       if (radio && !big && gatewayReachable(to)) {
         if (_sendGateway(bytes, pr, to: to)) return {to};
@@ -2106,12 +2244,16 @@ class TransportManager {
       }
     }
     if (hasGateway) add('Home gateway (LoRa)', TransportKind.lora, null);
+    final radioUp = radio?.status == TransportStatus.running;
+    final heard = radioUp ? _radioHeardCount() : null;
     if (paths.isEmpty) {
       return ConnectionSummary(
         best: null,
         bestRtt: null,
         backups: 0,
         checkEvery: probeInterval,
+        radioHeard: heard,
+        internetOn: relayConnected,
       );
     }
     final best = paths.first;
@@ -2124,11 +2266,26 @@ class TransportManager {
       failing: _peers.values.any(
         (p) => p.channel == scope && p.misses.values.any((m) => m > 0),
       ),
+      radioHeard: best.$2 == TransportKind.lora ? heard : null,
+      internetOn: relayConnected,
     );
   }
 
+  /// Phones on our channel heard over the radio recently.
+  int _radioHeardCount() {
+    final now = _clock();
+    var n = 0;
+    for (final p in _peers.values) {
+      if (p.channel != scope) continue;
+      if (usableLinks(p, now).contains(TransportKind.lora)) n++;
+    }
+    return n;
+  }
+
   /// Urgent: an urgent ring or an SOS (start, repeat, answer). These go
-  /// out on every path at once (v1.9.8).
+  /// out on LoRa and on the relay at the same time, every time (v1.9.8,
+  /// Phase 1). Receivers drop the second copy by frame sequence and by
+  /// ring or SOS id. Urgent rings still stop after 3 LoRa sends.
   static bool isUrgentFrame(Frame f) {
     if (f.type == FrameType.control) {
       final m = f.control;
@@ -2165,7 +2322,10 @@ class TransportManager {
       final pr = _radioPriority(frame);
       final r = radio;
       if (r != null && r.status == TransportStatus.running) {
-        r.sendRadio(bytes, peerIds: to == null ? null : {to}, priority: pr);
+        // Unheard phone: one channel broadcast, so a radio-only friend
+        // still gets the ring or SOS. Heard phone: directed.
+        final radioTo = to != null && radioReachable(to) ? {to} : null;
+        r.sendRadio(bytes, peerIds: radioTo, priority: pr);
       }
       if (hasGateway) _sendGateway(bytes, pr, to: to);
     }
@@ -2348,13 +2508,18 @@ class TransportManager {
   /// urgently) is decided on the plain [inner] frame, as for channel
   /// traffic; the radio only ever sees [bytes] (ciphertext). Addressed to
   /// the friend's radio node when it is known, else broadcast.
-  bool sendSealedRadio(Frame inner, Uint8List bytes, int peerId) {
+  bool sendSealedRadio(
+    Frame inner,
+    Uint8List bytes,
+    int peerId, {
+    bool broadcast = false,
+  }) {
     final r = radio;
     if (r == null || r.status != TransportStatus.running) return false;
     if (!radioAllowed(inner)) return false;
     return r.sendRadio(
       bytes,
-      peerIds: {peerId},
+      peerIds: broadcast ? null : {peerId},
       priority: _radioPriority(inner),
     );
   }
@@ -2822,6 +2987,8 @@ class ConnectionSummary {
     required this.checkEvery,
     this.failing = false,
     this.bestKind,
+    this.radioHeard,
+    this.internetOn = false,
   });
 
   /// "Direct", "Home relay", "Wi-Fi", "Bluetooth", ... null = nothing up.
@@ -2838,7 +3005,18 @@ class ConnectionSummary {
   /// Some link to a phone just missed a check (backups are carrying it).
   final bool failing;
 
+  /// Phones heard on the radio, when the radio is the best path.
+  final int? radioHeard;
+
+  /// A relay transport is connected.
+  final bool internetOn;
+
   String get text {
+    final heard = radioHeard;
+    if (bestKind == TransportKind.lora && heard != null) {
+      final who = heard == 0 ? 'nobody heard yet' : '$heard heard';
+      return 'Radio · $who · Internet ${internetOn ? 'on' : 'off'}';
+    }
     final b = best;
     if (b == null) {
       return 'Looking for a connection · checking every '
